@@ -8,6 +8,7 @@ penuh karena dataset tugas ini tanpa label/pasangan teks; fokus Tahap 5
 adalah Topic Modeling, sesuai model kelompok.
 """
 
+import hashlib
 import io
 import json
 import math
@@ -46,7 +47,6 @@ NMF_TOPICS = {
     5: [("counter", 1.711), ("link", .698), ("sosial", .488), ("menjadi", .093), ("dalam", .079), ("hoak", .079), ("pada", .071), ("mendaftar", .064), ("sebagai", .063), ("untuk", .058)],
     6: [("program", 1.760), ("mendaftar", .235), ("link", .128), ("kompascom", .126), ("mengakse", .125), ("pendaftaran", .103), ("tautan", .095), ("penelusuran", .094), ("suara", .093), ("kementerian", .090)],
 }
-LEMMA_MAP = {"media": "medium", "konteks": "kontek", "data": "datum", "hoaks": "hoak"}
 STOPWORDS_ID = set("yang dan di ke dari ini itu dengan untuk pada adalah ada akan atau juga sudah saya anda kami kita mereka dia ia tersebut dalam sebagai oleh karena saat telah dapat lebih sangat hanya namun tetapi jika maka agar supaya ketika setelah sebelum antara tentang seperti menjadi menggunakan dilakukan berdasarkan melalui terhadap kepada bagi para setiap lain sebuah suatu orang tahun hari penjelasan".split())
 STOPWORDS_EN = set("the a an and or of to in is are was were be been being for on with as by at from this that it its into about over after before between through during each other more most such no nor not only own same so than too very can will just should now".split())
 
@@ -56,16 +56,6 @@ def load_example_dataset() -> pd.DataFrame:
     return pd.read_csv(DATA_PATH, encoding="utf-8-sig")
 
 
-@st.cache_resource(show_spinner="Memuat model pretrained LDA & NMF...")
-def load_pretrained_models():
-    import joblib
-    from gensim import corpora
-    from gensim.models import LdaModel
-    dictionary = corpora.Dictionary.load(str(MODEL_DIR / "dictionary_hoaks.dict"))
-    lda = LdaModel.load(str(MODEL_DIR / "lda_hoaks_k7.model"))
-    nmf = joblib.load(MODEL_DIR / "nmf_hoaks_k7.joblib")
-    vectorizer = joblib.load(MODEL_DIR / "tfidf_vectorizer_hoaks.joblib")
-    return dictionary, lda, nmf, vectorizer
 
 
 def parse_slang(text: str) -> dict:
@@ -464,26 +454,38 @@ def stage2(data: dict) -> dict:
             tuple(sim_texts), tuple(sorted(cfg.items())))
     # Token untuk pelatihan Tahap 5: dataset contoh memakai tokens_stemmed
     # Anggota 1 yang sudah jadi (1.535 dokumen, tanpa stemming ulang).
-    # Dataset unggahan dibatasi 300 dokumen pertama agar tetap responsif.
+    # Dataset unggahan tidak dibatasi 300 dokumen. Agar halaman tetap cepat
+    # dibuka, awalnya hanya 100 dokumen pertama yang disiapkan untuk mode
+    # Cepat/Sedang; mode Penuh mem-preprocess seluruh dokumen unggahan
+    # setelah tombol latih ulang diklik.
     if data.get("is_example") and data["text_column"] == "teks" \
             and "tokens_stemmed" in df.columns:
         all_token_lists = [
             [t for t in str(row).split() if t.isalpha() and len(t) >= 3]
             for row in df["tokens_stemmed"].fillna("")
         ]
+        raw_training_texts = []
+        training_total_docs = len([t for t in all_token_lists if t])
+        training_fingerprint = "dataset-contoh"
         training_note = (
             "Pelatihan Tahap 5 memakai tokens_stemmed Anggota 1 untuk "
             f"{len(all_token_lists)} dokumen dataset contoh, sedangkan "
             "simulasi Tahap 2/3 mengikuti pengaturan dan jumlah baris slider."
         )
     else:
-        train_texts = texts[:300]
+        raw_training_texts = [t for t in texts if str(t).strip()]
+        training_total_docs = len(raw_training_texts)
+        training_fingerprint = hashlib.sha256(
+            ("\0".join(raw_training_texts) + repr(sorted(cfg.items()))).encode("utf-8")
+        ).hexdigest()[:16]
+        initial_texts = raw_training_texts[:100]
         with st.spinner("Menyiapkan dokumen pelatihan Tahap 5..."):
             all_token_lists = process_all_texts(
-                tuple(train_texts), tuple(sorted(cfg.items())))
+                tuple(initial_texts), tuple(sorted(cfg.items())))
         training_note = (
-            f"Pelatihan Tahap 5 memakai {len(all_token_lists)} dokumen "
-            "pertama hasil Tahap 2 agar aplikasi tetap responsif."
+            f"Mode penuh memakai seluruh {training_total_docs} dokumen unggahan. "
+            "Preprocessing seluruh dokumen baru dijalankan setelah tombol "
+            "Latih Ulang dengan Data Penuh diklik, agar halaman tetap cepat dibuka."
         )
     tab_steps, tab_before_after, tab_tutorial = st.tabs([
         "🔬 Simulasi Tabel Tahapan (Per Kalimat)",
@@ -519,6 +521,9 @@ def stage2(data: dict) -> dict:
             "    return stemmer.stem(teks)", language="python")
     data.update({"cfg": cfg, "token_lists": all_token_lists,
                  "sim_token_lists": sim_token_lists,
+                 "raw_training_texts": raw_training_texts,
+                 "training_total_docs": training_total_docs,
+                 "training_fingerprint": training_fingerprint,
                  "training_note": training_note})
     return data
 
@@ -632,7 +637,20 @@ def train_topic_model(texts: tuple, algorithm: str, num_topics: int, num_keyword
         }
         totals = weights.sum(axis=1, keepdims=True)
         distributions = (weights / np.maximum(totals, 1e-12)).tolist()
-        return topics, distributions
+        coherence = None
+        try:
+            from gensim import corpora as gensim_corpora
+            from gensim.models import CoherenceModel
+            coherence_dictionary = gensim_corpora.Dictionary(token_lists)
+            coherence = float(CoherenceModel(
+                topics=[[word for word, _ in topics[i]] for i in sorted(topics)],
+                texts=token_lists,
+                dictionary=coherence_dictionary,
+                coherence="c_v",
+            ).get_coherence())
+        except Exception:
+            coherence = None
+        return topics, distributions, coherence
     from gensim import corpora
     from gensim.models import LdaModel
     dictionary = corpora.Dictionary(token_lists)
@@ -646,7 +664,15 @@ def train_topic_model(texts: tuple, algorithm: str, num_topics: int, num_keyword
          for i in range(num_topics)]
         for bow in corpus
     ]
-    return topics, distributions
+    coherence = None
+    try:
+        from gensim.models import CoherenceModel
+        coherence = float(CoherenceModel(
+            model=model, texts=token_lists, dictionary=dictionary,
+            coherence="c_v").get_coherence())
+    except Exception:
+        coherence = None
+    return topics, distributions, coherence
 
 
 def pretrained_panel() -> None:
@@ -673,41 +699,18 @@ def pretrained_panel() -> None:
         "Inggris + lemmatisasi spaCy Inggris, bukan langsung dari tokens_stemmed "
         "Anggota 1, sehingga kata platform mendominasi topik."
     )
-    text = st.text_area(
-        "Coba teks baru pada model pretrained", height=140,
-        placeholder="Beredar unggahan video di media sosial Facebook yang mengklaim...")
-    if st.button("Analisis dengan Model Pretrained", type="primary"):
-        if not text.strip():
-            st.warning("Isi teksnya dulu.")
-        else:
-            table = str.maketrans({char: "" for char in string.punctuation})
-            tokens = [LEMMA_MAP.get(t, t) for t in text.translate(table).lower().split()
-                      if not t.isdigit() and len(t) > 3]
-            st.write("Token:", ", ".join(tokens) or "(kosong)")
-            try:
-                dictionary, lda, nmf, vectorizer = load_pretrained_models()
-                bow = dictionary.doc2bow(tokens)
-                if sum(count for _, count in bow) < 3:
-                    st.warning("Kata yang dikenal model sangat sedikit, hasil topik tidak dapat diandalkan.")
-                lda_dist = dict(lda.get_document_topics(bow, minimum_probability=0.0))
-                weights = nmf.transform(vectorizer.transform([" ".join(tokens)]))[0]
-                total = weights.sum()
-                result = pd.DataFrame({
-                    "Topik": list(range(1, 8)),
-                    "LDA": [lda_dist.get(i, 0.0) for i in range(7)],
-                    "NMF": [float(w / total) if total > 0 else 0.0 for w in weights],
-                }).set_index("Topik")
-                st.bar_chart(result)
-                st.dataframe(result.style.format("{:.2%}"), use_container_width=True)
-                st.caption("Distribusi topik bukan deteksi hoaks dan bukan vonis benar/salah.")
-            except Exception as exc:
-                st.error(f"Model pretrained gagal dimuat/dijalankan: {exc}")
-
 
 def topic_modeling_panel(data: dict) -> None:
-    if data.get("is_example"):
-        pretrained_panel()
-        st.divider()
+    # Panel hasil penelitian selalu ditampilkan, termasuk saat pengguna
+    # mengunggah dataset sendiri, agar coherence model penelitian tetap
+    # terlihat di bagian atas Tahap 5 sebelum simulasi latih ulang.
+    pretrained_panel()
+    if not data.get("is_example"):
+        st.info(
+            "Panel model penelitian di atas tetap ditampilkan sebagai hasil "
+            "kelompok. Simulasi latih ulang di bawah memakai dataset unggahan Anda."
+        )
+    st.divider()
     st.markdown("### Simulasi Latih Ulang Topic Modeling")
     st.caption(
         "Bagian ini hanya simulasi untuk menunjukkan proses pelatihan. "
@@ -720,13 +723,13 @@ def topic_modeling_panel(data: dict) -> None:
         ["LDA (Latent Dirichlet Allocation)", "NMF (Non-Negative Matrix Factorization)"])
     num_topics = col2.slider("Jumlah Topik (K):", min_value=2, max_value=15, value=7)
     num_keywords = col3.slider("Jumlah Kata Kunci per Topik:", min_value=3, max_value=10, value=5)
-    total_docs = len([t for t in data["token_lists"] if t])
+    total_docs = int(data.get("training_total_docs") or len([t for t in data["token_lists"] if t]))
     mode = st.radio(
         "Mode simulasi latih ulang:",
         [
             f"Cepat — demo {min(35, total_docs)} dokumen pertama",
             f"Sedang — {min(100, total_docs)} dokumen pertama",
-            f"Penuh — {total_docs} dokumen (lebih lama)",
+            f"Penuh — semua {total_docs} dokumen (lebih lama)",
         ],
         horizontal=True,
     )
@@ -736,7 +739,10 @@ def topic_modeling_panel(data: dict) -> None:
         limit = min(100, total_docs)
     else:
         limit = total_docs
-    run_key = f"full_training_{algorithm}_{num_topics}_{num_keywords}_{limit}"
+    run_key = (
+        f"full_training_{data.get('training_fingerprint', 'dataset')}_"
+        f"{algorithm}_{num_topics}_{num_keywords}_{limit}"
+    )
     if limit == total_docs and total_docs > 100:
         if st.button("Latih Ulang dengan Data Penuh", type="primary"):
             st.session_state[run_key] = True
@@ -746,10 +752,17 @@ def topic_modeling_panel(data: dict) -> None:
                 "Klik tombol di atas hanya jika memang ingin melatih ulang seluruh dokumen."
             )
             return
-    selected_tokens = [t for t in data["token_lists"] if t][:limit]
+    raw_training_texts = data.get("raw_training_texts") or []
+    if raw_training_texts and limit > len(data["token_lists"]):
+        with st.spinner(f"Mem-preprocess seluruh {len(raw_training_texts)} dokumen unggahan..."):
+            full_token_lists = process_all_texts(
+                tuple(raw_training_texts), tuple(sorted(data["cfg"].items())))
+        selected_tokens = [t for t in full_token_lists if t][:limit]
+    else:
+        selected_tokens = [t for t in data["token_lists"] if t][:limit]
     texts = tuple(" ".join(t) for t in selected_tokens)
     try:
-        topics, distributions = train_topic_model(
+        topics, distributions, coherence = train_topic_model(
             texts, algorithm, int(num_topics), int(num_keywords))
     except Exception as exc:
         st.error(f"Pelatihan model gagal: {exc}")
@@ -763,6 +776,19 @@ def topic_modeling_panel(data: dict) -> None:
         st.caption(
             data.get("training_note", f"Model dilatih dari {len(texts)} dokumen.")
             + " Default K=7 mengikuti model kelompok Anggota 2 Revisi."
+        )
+    algorithm_short = algorithm.split(" ")[0]
+    if coherence is not None:
+        st.metric(
+            f"Coherence c_v hasil latih ulang {algorithm_short}",
+            f"{coherence:.4f}".replace(".", ","),
+        )
+        st.caption(
+            f"Nilai ini dihitung dari simulasi {algorithm_short} pada "
+            f"{len(selected_tokens)} dokumen, K={int(num_topics)}, dan "
+            f"{int(num_keywords)} kata kunci per topik. Nilainya dapat berbeda "
+            "dari coherence model penelitian di atas jika dataset, preprocessing, "
+            "atau pengaturannya berbeda."
         )
     topic_items = list(topics.items())
     for start in range(0, len(topic_items), 2):
