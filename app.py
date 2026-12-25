@@ -694,11 +694,6 @@ def pretrained_panel() -> None:
         if PYLDAVIS_PATH.exists():
             components.html(PYLDAVIS_PATH.read_text(encoding="utf-8", errors="ignore"),
                             height=800, scrolling=True)
-    st.warning(
-        "Artefak pretrained dilatih dari 703 dokumen terfilter dengan stopword "
-        "Inggris + lemmatisasi spaCy Inggris, bukan langsung dari tokens_stemmed "
-        "Anggota 1, sehingga kata platform mendominasi topik."
-    )
 
 def topic_modeling_panel(data: dict) -> None:
     # Panel hasil penelitian selalu ditampilkan, termasuk saat pengguna
