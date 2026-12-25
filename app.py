@@ -11,6 +11,7 @@ adalah Topic Modeling, sesuai model kelompok.
 import io
 import json
 import math
+import html
 import re
 import string
 from collections import Counter
@@ -86,51 +87,208 @@ def get_stemmer():
         return None
 
 
+@st.cache_data(show_spinner=False)
+def get_stem_map() -> dict:
+    """Peta stemming Anggota 1: tokens_clean -> tokens_stemmed.
+
+    Dataset contoh sudah punya hasil stemming untuk 1.535 dokumen. Memakai
+    peta ini membuat Tahap 2 nyaris instan; Sastrawi hanya dipanggil untuk
+    token baru yang tidak ada di dataset contoh. Tanpa peta ini, stemming
+    belasan ribu token unik membuat aplikasi online macet belasan menit.
+    """
+    try:
+        df = load_example_dataset()
+        mapping = {}
+        for clean, stemmed in zip(df["tokens_clean"], df["tokens_stemmed"]):
+            for source, target in zip(str(clean).split(), str(stemmed).split()):
+                mapping.setdefault(source.lower(), target.lower())
+        return mapping
+    except Exception:
+        return {}
+
+
 @lru_cache(maxsize=None)
 def stem_token(token: str) -> str:
-    """Stem satu token unik saja; token berulang memakai hasil cache.
-
-    Tanpa cache ini, stemming Sastrawi atas 1.535 dokumen membuat render
-    pertama aplikasi sangat lama karena kata yang sama di-stem berulang kali.
-    """
+    """Stem satu token: pakai peta Anggota 1 dulu, Sastrawi untuk token baru."""
+    known = get_stem_map().get(token.lower())
+    if known is not None:
+        return known
     stemmer = get_stemmer()
     return stemmer.stem(token) if stemmer is not None else token
 
 
+EMOJI_PATTERN = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0001F000-\U0001F2FF"
+    "\uFE0F\u200D"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def _split_token_affixes(token: str) -> tuple[str, str, str]:
+    """Pisahkan tanda baca/emoji di tepi token dari inti katanya."""
+    match = re.match(r"^([^\w@#]*)(.*?)([^\w]*)$", token, flags=re.UNICODE)
+    if not match:
+        return "", token, ""
+    return match.group(1), match.group(2), match.group(3)
+
+
+def _restore_case(original: str, transformed: str, cfg: dict) -> str:
+    if cfg.get("case_folding", True):
+        return transformed
+    if original.isupper():
+        return transformed.upper()
+    if original[:1].isupper():
+        return transformed[:1].upper() + transformed[1:]
+    return transformed
+
+
 def preprocessing_steps(text: str, cfg: dict) -> list[tuple[str, str]]:
-    """Kembalikan tahapan preprocessing seperti tabel referensi."""
+    """Preprocessing yang benar-benar mengikuti pilihan checkbox pengguna.
+
+    Setiap opsi cleansing berdiri sendiri. Bila checkbox tidak dicentang,
+    unsur tersebut dipertahankan sampai token akhir, termasuk emoji,
+    tanda baca, angka, URL, mention, dan hashtag.
+    """
+    # Kompatibilitas bila cfg lama hanya punya clean_url/clean_punct gabungan.
+    clean_html = cfg.get("clean_html", True)
+    clean_url = cfg.get("clean_url", True)
+    clean_mention = cfg.get("clean_mention", clean_url)
+    clean_hashtag = cfg.get("clean_hashtag", clean_url)
+    clean_punct = cfg.get("clean_punct", True)
+    clean_emoji = cfg.get("clean_emoji", clean_punct)
+
     steps = [("0. Teks Asli (Raw)", str(text))]
+
+    def add_step(name: str, value: str, active: bool = True) -> None:
+        # Tabel hanya menampilkan tahap yang benar-benar dipilih pengguna.
+        # Checkbox yang tidak dicentang tidak menghasilkan baris tahap.
+        if active:
+            steps.append((f"{len(steps)}. {name}", value))
     current = str(text)
-    if cfg["clean_url"]:
-        current = re.sub(r"http\S+|www\.\S+|@\w+|#\w+", " ", current)
-    steps.append(("1. Cleansing (URL/Mention/Hashtag)", current.strip()))
+
+    if clean_html:
+        # Sama seperti bersihkan_html Anggota 1 di Colab: buang tag HTML,
+        # isi script/style, lalu ubah entitas seperti &amp; dan &nbsp;.
+        current = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1>", " ", current)
+        current = re.sub(r"<[^>]+>", " ", current)
+        current = html.unescape(current)
+    add_step("Hapus HTML", re.sub(r"\s+", " ", current).strip(), clean_html)
+
+    if clean_url:
+        current = re.sub(r"https?://\S+|www\.\S+", " ", current)
+    add_step("Hapus URL", re.sub(r"\s+", " ", current).strip(), clean_url)
+
+    if clean_mention:
+        current = re.sub(r"@\w+", " ", current)
+    add_step("Hapus @Mention", re.sub(r"\s+", " ", current).strip(), clean_mention)
+
+    if clean_hashtag:
+        current = re.sub(r"#\w+", " ", current)
+    add_step("Hapus #Hashtag", re.sub(r"\s+", " ", current).strip(), clean_hashtag)
+
     if cfg["clean_number"]:
-        current = re.sub(r"\d+", " ", current)
-    steps.append(("2. Hapus Angka", re.sub(r"\s+", " ", current).strip()))
-    if cfg["clean_punct"]:
-        current = re.sub(r"[^\w\s]", " ", current, flags=re.UNICODE)
-        current = re.sub(r"[^\x00-\x7F]+", " ", current)
-    steps.append(("3. Hapus Tanda Baca & Emoji", re.sub(r"\s+", " ", current).strip()))
+        current = re.sub(r"\d+(?:[.,]\d+)?", " ", current)
+    add_step("Hapus Angka", re.sub(r"\s+", " ", current).strip(), cfg["clean_number"])
+
+    if clean_punct:
+        # Emoji ditangani checkbox terpisah. URL/mention/hashtag yang
+        # dipilih untuk dipertahankan juga dilindungi dari penghapusan
+        # tanda baca, supaya simbol ://, @, dan # tidak hilang diam-diam.
+        protected = []
+        if not clean_html:
+            protected.append(r"</?[A-Za-z][^>]*>|&[A-Za-z]+;|&#\d+;")
+        if not clean_url:
+            protected.append(r"https?://\S+|www\.\S+")
+        if not clean_mention:
+            protected.append(r"@\w+")
+        if not clean_hashtag:
+            protected.append(r"#\w+")
+        if not cfg["clean_number"]:
+            protected.append(r"\d+(?:[.,]\d+)?")
+        protected_pattern = re.compile("|".join(protected)) if protected else None
+        cleaned_parts = []
+        position = 0
+        spans = list(protected_pattern.finditer(current)) if protected_pattern else []
+        for span in spans + [None]:
+            end = span.start() if span else len(current)
+            segment = current[position:end]
+            cleaned_parts.append("".join(
+                " " if (not ch.isalnum() and not ch.isspace()
+                        and not EMOJI_PATTERN.fullmatch(ch)) else ch
+                for ch in segment
+            ))
+            if span:
+                cleaned_parts.append(span.group(0))
+                position = span.end()
+        current = "".join(cleaned_parts)
+    add_step("Hapus Tanda Baca", re.sub(r"\s+", " ", current).strip(), clean_punct)
+
+    if clean_emoji:
+        current = EMOJI_PATTERN.sub(" ", current)
+    add_step("Hapus Emoji", re.sub(r"\s+", " ", current).strip(), clean_emoji)
+
     if cfg["case_folding"]:
         current = current.lower()
-    steps.append(("4. Case Folding (Lowercase)", re.sub(r"\s+", " ", current).strip()))
+    add_step("Case Folding (Lowercase)", re.sub(r"\s+", " ", current).strip(), cfg["case_folding"])
+
     tokens = current.split()
     if cfg["use_slang"]:
         slang = parse_slang(cfg["slang_text"])
-        tokens = [slang.get(t.lower(), t) for t in tokens]
-    steps.append(("5. Normalisasi Slang", " ".join(tokens)))
-    tokens = [t for t in tokens if len(t) >= 3]
-    steps.append(("6. Tokenisasi", ", ".join(tokens)))
+        normalized = []
+        for token in tokens:
+            prefix, core, suffix = _split_token_affixes(token)
+            replacement = None if re.search(r"</?[A-Za-z][^>]*>|&[A-Za-z]+;|&#\d+;", token) else slang.get(core.lower())
+            if replacement is None:
+                normalized.append(token)
+            else:
+                normalized.append(
+                    prefix + _restore_case(core, replacement, cfg) + suffix)
+        tokens = normalized
+    add_step("Normalisasi Slang", " ".join(tokens), cfg["use_slang"])
+
+    # Tokenisasi hanya memecah teks menjadi token; tidak ada filter panjang
+    # tersembunyi. Kata pendek, angka, dan emoji yang dipilih untuk
+    # dipertahankan tetap masuk token akhir.
+    add_step("Tokenisasi", ", ".join(tokens))
+
     if cfg["remove_stopwords"]:
         stops = STOPWORDS_ID if cfg["language"] == "Bahasa Indonesia" else STOPWORDS_EN
         extra = {s.strip().lower() for s in cfg["extra_stopwords"].split(",") if s.strip()}
-        tokens = [t for t in tokens if t.lower() not in stops | extra]
-    steps.append(("7. Stopword Removal", " ".join(tokens)))
-    if cfg["stemming"] and cfg["language"] == "Bahasa Indonesia":
-        tokens = [stem_token(t) for t in tokens]
-    steps.append(("8. Stemming / Lemmatization (Hasil Akhir)", " ".join(tokens)))
-    return steps
+        kept = []
+        for token in tokens:
+            _, core, _ = _split_token_affixes(token)
+            if re.search(r"</?[A-Za-z][^>]*>|&[A-Za-z]+;|&#\d+;", token) or core.lower() not in stops | extra:
+                kept.append(token)
+        tokens = kept
+    add_step("Stopword Removal", " ".join(tokens), cfg["remove_stopwords"])
 
+    if cfg["stemming"] and cfg["language"] == "Bahasa Indonesia":
+        stemmed_tokens = []
+        for token in tokens:
+            prefix, core, suffix = _split_token_affixes(token)
+            if not core or any(ch.isdigit() for ch in core) \
+                    or core.startswith(("@", "#")) or "://" in core \
+                    or re.search(r"</?[A-Za-z][^>]*>|&[A-Za-z]+;|&#\d+;", token):
+                # Angka, URL, mention, hashtag, dan emoji murni tidak
+                # di-stemming agar pilihan mempertahankannya tidak dibatalkan.
+                if any(ch.isdigit() for ch in core):
+                    core = re.sub(r"(?<=\d),(?=\d)", ".", core)
+                stemmed_tokens.append(prefix + core + suffix)
+            else:
+                stemmed = stem_token(core.lower())
+                stemmed_tokens.append(
+                    prefix + _restore_case(core, stemmed, cfg) + suffix)
+        tokens = stemmed_tokens
+    add_step(
+        "Stemming / Lemmatization (Hasil Akhir)" if cfg["stemming"]
+        else "Hasil Akhir Preprocessing",
+        " ".join(tokens),
+    )
+    return steps
 
 def final_tokens(text: str, cfg: dict) -> list[str]:
     return preprocessing_steps(text, cfg)[-1][1].split()
@@ -252,6 +410,7 @@ def stage1(language: str):
         "label_column": None if label_column == "(Tidak Ada)" else label_column,
         "pair_column": None if pair_column.startswith("(Tidak Ada") else pair_column,
         "sim_rows": sim_rows, "language": language,
+        "is_example": source == "Gunakan Dataset Contoh",
     }
 
 
@@ -261,9 +420,14 @@ def stage2(data: dict) -> dict:
     col1, col2, col3 = st.columns(3)
     with col1:
         st.markdown("**1. Cleansing & Case Folding**")
-        clean_url = st.checkbox("Hapus URL, @Mention, #Hashtag", value=True)
+        st.caption("Centang hanya yang ingin dihapus. Yang tidak dicentang akan dipertahankan sampai hasil akhir.")
+        clean_html = st.checkbox("Hapus HTML", value=True)
+        clean_url = st.checkbox("Hapus URL", value=True)
+        clean_mention = st.checkbox("Hapus @Mention", value=True)
+        clean_hashtag = st.checkbox("Hapus #Hashtag", value=True)
         clean_number = st.checkbox("Hapus Angka", value=True)
-        clean_punct = st.checkbox("Hapus Tanda Baca & Emoji", value=True)
+        clean_punct = st.checkbox("Hapus Tanda Baca", value=True)
+        clean_emoji = st.checkbox("Hapus Emoji", value=True)
         case_folding = st.checkbox("Case Folding (Lowercase)", value=True)
     with col2:
         st.markdown("**2. Normalisasi Kata Tidak Baku**")
@@ -281,7 +445,9 @@ def stage2(data: dict) -> dict:
         extra_stopwords = st.text_input("Tambahan Stopwords (pisahkan koma):", value=default_extra)
         stemming = st.checkbox("Aktifkan Stemming / Lemmatization", value=True)
     cfg = {
-        "language": language, "clean_url": clean_url,
+        "language": language, "clean_html": clean_html, "clean_url": clean_url,
+        "clean_mention": clean_mention, "clean_hashtag": clean_hashtag,
+        "clean_emoji": clean_emoji,
         "clean_number": clean_number, "clean_punct": clean_punct,
         "case_folding": case_folding, "use_slang": use_slang,
         "slang_text": slang_text, "remove_stopwords": remove_stopwords,
@@ -290,10 +456,35 @@ def stage2(data: dict) -> dict:
     df = data["df"]
     texts = df[data["text_column"]].fillna("").astype(str).tolist()
     sim_texts = texts[:data["sim_rows"]]
+    # Slider Tahap 1 benar-benar membatasi simulasi Tahap 2/3. Versi lama
+    # mem-preprocess seluruh 1.535 dokumen di sini sehingga halaman macet
+    # belasan menit di Streamlit Cloud walaupun slider hanya 6 baris.
     with st.spinner("Menjalankan preprocessing..."):
-        all_token_lists = process_all_texts(
-            tuple(texts), tuple(sorted(cfg.items())))
-    sim_token_lists = all_token_lists[:data["sim_rows"]]
+        sim_token_lists = process_all_texts(
+            tuple(sim_texts), tuple(sorted(cfg.items())))
+    # Token untuk pelatihan Tahap 5: dataset contoh memakai tokens_stemmed
+    # Anggota 1 yang sudah jadi (1.535 dokumen, tanpa stemming ulang).
+    # Dataset unggahan dibatasi 300 dokumen pertama agar tetap responsif.
+    if data.get("is_example") and data["text_column"] == "teks" \
+            and "tokens_stemmed" in df.columns:
+        all_token_lists = [
+            [t for t in str(row).split() if t.isalpha() and len(t) >= 3]
+            for row in df["tokens_stemmed"].fillna("")
+        ]
+        training_note = (
+            "Pelatihan Tahap 5 memakai tokens_stemmed Anggota 1 untuk "
+            f"{len(all_token_lists)} dokumen dataset contoh, sedangkan "
+            "simulasi Tahap 2/3 mengikuti pengaturan dan jumlah baris slider."
+        )
+    else:
+        train_texts = texts[:300]
+        with st.spinner("Menyiapkan dokumen pelatihan Tahap 5..."):
+            all_token_lists = process_all_texts(
+                tuple(train_texts), tuple(sorted(cfg.items())))
+        training_note = (
+            f"Pelatihan Tahap 5 memakai {len(all_token_lists)} dokumen "
+            "pertama hasil Tahap 2 agar aplikasi tetap responsif."
+        )
     tab_steps, tab_before_after, tab_tutorial = st.tabs([
         "🔬 Simulasi Tabel Tahapan (Per Kalimat)",
         "📋 Simulasi Seluruh Dokumen (Before vs After)",
@@ -327,7 +518,8 @@ def stage2(data: dict) -> dict:
             "    teks = stopword.remove(teks)\n"
             "    return stemmer.stem(teks)", language="python")
     data.update({"cfg": cfg, "token_lists": all_token_lists,
-                 "sim_token_lists": sim_token_lists})
+                 "sim_token_lists": sim_token_lists,
+                 "training_note": training_note})
     return data
 
 
@@ -419,7 +611,7 @@ def stage3(data: dict) -> None:
             "bow = CountVectorizer().fit_transform(texts)\n"
             "tfidf = TfidfVectorizer().fit_transform(texts)\n"
             "print(bow.shape, tfidf.shape)", language="python")
-    st.caption("Matriks simulasi memakai dokumen pada slider Tahap 1 dan maksimal 60 fitur teratas agar terbaca; pelatihan Tahap 5 memakai seluruh dataset aktif.")
+    st.caption("Matriks simulasi memakai dokumen pada slider Tahap 1 dan maksimal 60 fitur teratas agar terbaca.")
 
 
 @st.cache_data(show_spinner="Melatih model topic modeling...")
@@ -457,25 +649,121 @@ def train_topic_model(texts: tuple, algorithm: str, num_topics: int, num_keyword
     return topics, distributions
 
 
+def pretrained_panel() -> None:
+    st.markdown("### Hasil Penelitian Kelompok (Model Pretrained Anggota 2 Revisi)")
+    st.caption(
+        "Ini hasil utama penelitian kelompok: LDA dan NMF K=7 yang sudah "
+        "dilatih sebelumnya. Bagian ini tidak dilatih ulang saat halaman dibuka, "
+        "jadi tampil cepat tanpa mengurangi data penelitian."
+    )
+    col1, col2 = st.columns(2)
+    col1.metric("Coherence c_v LDA pretrained", "0,3756")
+    col2.metric("Coherence c_v NMF pretrained", "0,4613")
+    tab_lda, tab_nmf, tab_vis = st.tabs(["Topik LDA pretrained", "Topik NMF pretrained", "Visualisasi pyLDAvis"])
+    with tab_lda:
+        st.dataframe(topic_frame(LDA_TOPICS), use_container_width=True, hide_index=True)
+    with tab_nmf:
+        st.dataframe(topic_frame(NMF_TOPICS), use_container_width=True, hide_index=True)
+    with tab_vis:
+        if PYLDAVIS_PATH.exists():
+            components.html(PYLDAVIS_PATH.read_text(encoding="utf-8", errors="ignore"),
+                            height=800, scrolling=True)
+    st.warning(
+        "Artefak pretrained dilatih dari 703 dokumen terfilter dengan stopword "
+        "Inggris + lemmatisasi spaCy Inggris, bukan langsung dari tokens_stemmed "
+        "Anggota 1, sehingga kata platform mendominasi topik."
+    )
+    text = st.text_area(
+        "Coba teks baru pada model pretrained", height=140,
+        placeholder="Beredar unggahan video di media sosial Facebook yang mengklaim...")
+    if st.button("Analisis dengan Model Pretrained", type="primary"):
+        if not text.strip():
+            st.warning("Isi teksnya dulu.")
+        else:
+            table = str.maketrans({char: "" for char in string.punctuation})
+            tokens = [LEMMA_MAP.get(t, t) for t in text.translate(table).lower().split()
+                      if not t.isdigit() and len(t) > 3]
+            st.write("Token:", ", ".join(tokens) or "(kosong)")
+            try:
+                dictionary, lda, nmf, vectorizer = load_pretrained_models()
+                bow = dictionary.doc2bow(tokens)
+                if sum(count for _, count in bow) < 3:
+                    st.warning("Kata yang dikenal model sangat sedikit, hasil topik tidak dapat diandalkan.")
+                lda_dist = dict(lda.get_document_topics(bow, minimum_probability=0.0))
+                weights = nmf.transform(vectorizer.transform([" ".join(tokens)]))[0]
+                total = weights.sum()
+                result = pd.DataFrame({
+                    "Topik": list(range(1, 8)),
+                    "LDA": [lda_dist.get(i, 0.0) for i in range(7)],
+                    "NMF": [float(w / total) if total > 0 else 0.0 for w in weights],
+                }).set_index("Topik")
+                st.bar_chart(result)
+                st.dataframe(result.style.format("{:.2%}"), use_container_width=True)
+                st.caption("Distribusi topik bukan deteksi hoaks dan bukan vonis benar/salah.")
+            except Exception as exc:
+                st.error(f"Model pretrained gagal dimuat/dijalankan: {exc}")
+
+
 def topic_modeling_panel(data: dict) -> None:
-    st.markdown("### 5. Topic Modeling (Berdasarkan Dataset Aktif)")
+    if data.get("is_example"):
+        pretrained_panel()
+        st.divider()
+    st.markdown("### Simulasi Latih Ulang Topic Modeling")
+    st.caption(
+        "Bagian ini hanya simulasi untuk menunjukkan proses pelatihan. "
+        "Mode cepat memakai sebagian dokumen agar responsif dan hasilnya "
+        "bukan hasil utama penelitian."
+    )
     col1, col2, col3 = st.columns(3)
     algorithm = col1.selectbox(
         "Pilih Algoritma:",
         ["LDA (Latent Dirichlet Allocation)", "NMF (Non-Negative Matrix Factorization)"])
     num_topics = col2.slider("Jumlah Topik (K):", min_value=2, max_value=15, value=7)
     num_keywords = col3.slider("Jumlah Kata Kunci per Topik:", min_value=3, max_value=10, value=5)
-    texts = tuple(" ".join(t) for t in data["token_lists"] if t)
+    total_docs = len([t for t in data["token_lists"] if t])
+    mode = st.radio(
+        "Mode simulasi latih ulang:",
+        [
+            f"Cepat — demo {min(35, total_docs)} dokumen pertama",
+            f"Sedang — {min(100, total_docs)} dokumen pertama",
+            f"Penuh — {total_docs} dokumen (lebih lama)",
+        ],
+        horizontal=True,
+    )
+    if mode.startswith("Cepat"):
+        limit = min(35, total_docs)
+    elif mode.startswith("Sedang"):
+        limit = min(100, total_docs)
+    else:
+        limit = total_docs
+    run_key = f"full_training_{algorithm}_{num_topics}_{num_keywords}_{limit}"
+    if limit == total_docs and total_docs > 100:
+        if st.button("Latih Ulang dengan Data Penuh", type="primary"):
+            st.session_state[run_key] = True
+        if not st.session_state.get(run_key):
+            st.info(
+                "Mode penuh tidak dijalankan otomatis agar halaman cepat dibuka. "
+                "Klik tombol di atas hanya jika memang ingin melatih ulang seluruh dokumen."
+            )
+            return
+    selected_tokens = [t for t in data["token_lists"] if t][:limit]
+    texts = tuple(" ".join(t) for t in selected_tokens)
     try:
         topics, distributions = train_topic_model(
             texts, algorithm, int(num_topics), int(num_keywords))
     except Exception as exc:
         st.error(f"Pelatihan model gagal: {exc}")
         return
-    st.caption(
-        f"Model dilatih dari {len(texts)} dokumen dataset aktif hasil Tahap 2. "
-        "Default K=7 mengikuti model kelompok Anggota 2 Revisi."
-    )
+    if limit < total_docs:
+        st.warning(
+            f"Simulasi ini hanya memakai {limit} dari {total_docs} dokumen agar cepat. "
+            "Hasilnya untuk demonstrasi proses, bukan kesimpulan penelitian."
+        )
+    else:
+        st.caption(
+            data.get("training_note", f"Model dilatih dari {len(texts)} dokumen.")
+            + " Default K=7 mengikuti model kelompok Anggota 2 Revisi."
+        )
     topic_items = list(topics.items())
     for start in range(0, len(topic_items), 2):
         cols = st.columns(2)
@@ -490,59 +778,11 @@ def topic_modeling_panel(data: dict) -> None:
         dist = distributions[i]
         rows.append({
             "Kode_Doc": f"D{i + 1}",
-            "Teks_Dokumen": " ".join(data["token_lists"][i])[:220],
+            "Teks_Dokumen": " ".join(selected_tokens[i])[:220],
             "Topik_Dominan": f"Topik {int(np.argmax(dist)) + 1}",
             "Distribusi Probabilitas Topik": [round(float(x), 4) for x in dist],
         })
     st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-    with st.expander("Model pretrained kelompok Anggota 2 Revisi, coherence, pyLDAvis, dan coba teks baru"):
-        col1, col2 = st.columns(2)
-        col1.metric("Coherence c_v LDA pretrained", "0,3756")
-        col2.metric("Coherence c_v NMF pretrained", "0,4613")
-        tab_lda, tab_nmf, tab_vis = st.tabs(["Topik LDA pretrained", "Topik NMF pretrained", "Visualisasi pyLDAvis"])
-        with tab_lda:
-            st.dataframe(topic_frame(LDA_TOPICS), use_container_width=True, hide_index=True)
-        with tab_nmf:
-            st.dataframe(topic_frame(NMF_TOPICS), use_container_width=True, hide_index=True)
-        with tab_vis:
-            if PYLDAVIS_PATH.exists():
-                components.html(PYLDAVIS_PATH.read_text(encoding="utf-8", errors="ignore"),
-                                height=800, scrolling=True)
-        st.warning(
-            "Artefak pretrained dilatih dari 703 dokumen terfilter dengan stopword "
-            "Inggris + lemmatisasi spaCy Inggris, bukan langsung dari tokens_stemmed "
-            "Anggota 1, sehingga kata platform mendominasi topik."
-        )
-        text = st.text_area(
-            "Coba teks baru pada model pretrained", height=140,
-            placeholder="Beredar unggahan video di media sosial Facebook yang mengklaim...")
-        if st.button("Analisis dengan Model Pretrained", type="primary"):
-            if not text.strip():
-                st.warning("Isi teksnya dulu.")
-            else:
-                table = str.maketrans({char: "" for char in string.punctuation})
-                tokens = [LEMMA_MAP.get(t, t) for t in text.translate(table).lower().split()
-                          if not t.isdigit() and len(t) > 3]
-                st.write("Token:", ", ".join(tokens) or "(kosong)")
-                try:
-                    dictionary, lda, nmf, vectorizer = load_pretrained_models()
-                    bow = dictionary.doc2bow(tokens)
-                    if sum(count for _, count in bow) < 3:
-                        st.warning("Kata yang dikenal model sangat sedikit, hasil topik tidak dapat diandalkan.")
-                    lda_dist = dict(lda.get_document_topics(bow, minimum_probability=0.0))
-                    weights = nmf.transform(vectorizer.transform([" ".join(tokens)]))[0]
-                    total = weights.sum()
-                    result = pd.DataFrame({
-                        "Topik": list(range(1, 8)),
-                        "LDA": [lda_dist.get(i, 0.0) for i in range(7)],
-                        "NMF": [float(w / total) if total > 0 else 0.0 for w in weights],
-                    }).set_index("Topik")
-                    st.bar_chart(result)
-                    st.dataframe(result.style.format("{:.2%}"), use_container_width=True)
-                    st.caption("Distribusi topik bukan deteksi hoaks dan bukan vonis benar/salah.")
-                except Exception as exc:
-                    st.error(f"Model pretrained gagal dimuat/dijalankan: {exc}")
-
 
 def stage5(data: dict, enabled: bool) -> None:
     st.header("Tahap 5: Pemodelan Topik Sesuai Dataset Anda")
